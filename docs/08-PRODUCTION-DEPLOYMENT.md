@@ -476,14 +476,19 @@ bash /opt/aastar-price/src/deploy/production/nginx/vhost-check.sh > /root/vhosts
 5. **Install the vhost** (one new file; nothing else is edited):
 
 ```bash
-cp /opt/aastar-price/src/deploy/production/nginx/host-vhost-aastar-pi.conf /etc/nginx/conf.d/aastar-pi.conf
+cp /opt/aastar-price/src/deploy/production/nginx/host-vhost-aastar-pi.conf /etc/nginx/sites-available/aastar-pi.kpndomain.com.conf
+ln -s /etc/nginx/sites-available/aastar-pi.kpndomain.com.conf /etc/nginx/sites-enabled/aastar-pi.kpndomain.com.conf
 nginx -t && systemctl reload nginx
 ```
 
-   Hosts that use `sites-available` instead: copy to `/etc/nginx/sites-available/aastar-pi.conf`, run
-   `ln -s /etc/nginx/sites-available/aastar-pi.conf /etc/nginx/sites-enabled/aastar-pi.conf`, then the same
-   `nginx -t && systemctl reload nginx`. `reload` is graceful: running requests finish and no site goes down. If
-   `nginx -t` fails, nothing was reloaded: remove the new file (`rm /etc/nginx/conf.d/aastar-pi.conf`) and paste the
+   Most vhosts on this host live in `sites-available`, linked from `sites-enabled`, and listen with `listen 80;` and
+   `listen [::]:80;`, as this file does (24 Nov 2026). `nginx -t` already printed warnings before this change
+   (`conflicting server name "jettyplanning.energi-up.com"` and `"overtime-monitoring.kpndomain.com"`, `protocol
+   options redefined for [::]:443`): they belong to other apps' files. Tell their owners; do not touch them. A new
+   warning naming `aastar-pi` is not expected.
+
+   `reload` is graceful: running requests finish and no site goes down. If
+   `nginx -t` fails, nothing was reloaded: remove the link (`rm /etc/nginx/sites-enabled/aastar-pi.kpndomain.com.conf`) and paste the
    message back.
 
 6. **Prove the other apps are unchanged:**
@@ -491,12 +496,15 @@ nginx -t && systemctl reload nginx
 ```bash
 bash /opt/aastar-price/src/deploy/production/nginx/vhost-check.sh > /root/vhosts-after.txt
 diff /root/vhosts-before.txt /root/vhosts-after.txt && echo "no other site changed"
-curl -s -o /dev/null -w '%{http_code}\n' --resolve aastar-pi.kpndomain.com:80:172.28.80.50 http://aastar-pi.kpndomain.com/api/health/ready
+curl -s --resolve aastar-pi.kpndomain.com:80:172.28.80.50 http://aastar-pi.kpndomain.com/api/health/ready; echo
 ```
 
-   The `diff` may show **only** the `aastar-pi.kpndomain.com` line (from whatever answered before, to `http 200`), and
-   the last line prints `200`. If any other line changed, undo step 5 (`rm` the file, then
-   `nginx -t && systemctl reload nginx`) and paste both files back.
+   No other app's line may change. An unknown name on this host is answered by another app's default site, so
+   `aastar-pi.kpndomain.com` already shows `http 200` before the change and the `diff` may print nothing at all. The
+   app itself is proved by the last line: its body must be `{"status":"ready",…}`. If any other line changed, undo
+   step 5 (`rm` the link, then `nginx -t && systemctl reload nginx`) and paste both files back.
+   `https://aastar-pi…` reaches another app's certificate and site (there is no certificate for the name): users
+   use `http://`.
 
 7. **The backend's address settings. PuTTY on 172.28.80.51 (BE):**
 
@@ -518,7 +526,7 @@ grep -E '^(APP_BASE_URL|APP_ALLOWED_ORIGINS|HUB_REDIRECT_URI)=' /opt/aastar-pric
 
    Then tell users the new address and update Sentinel's notes.
 
-**Undo**: on FE, `rm /etc/nginx/conf.d/aastar-pi.conf && nginx -t && systemctl reload nginx`. On BE, set the three
+**Undo**: on FE, `rm /etc/nginx/sites-enabled/aastar-pi.kpndomain.com.conf && nginx -t && systemctl reload nginx`. On BE, set the three
 lines back to `http://172.28.80.50:3170…` and recreate `api worker`.
 
 **HTTPS later**: a `listen 443 ssl` server with a certificate covering the name (check whether the host's
