@@ -1,3 +1,4 @@
 # Development and test tools - not installed in the runtime image.
 -r requirements.txt
 pytest==8.3.4
+fakeredis==2.26.2

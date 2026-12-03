@@ -77,15 +77,10 @@ for tok in (os.environ["SUBNETS"] + " " + os.environ["ROUTES"] + " " + os.enviro
 fence = [ipaddress.ip_network(x) for x in ("172.28.0.0/16", "172.29.0.0/16", "172.30.0.0/16", "172.31.0.0/16")]
 fence.append(ipaddress.ip_network(os.environ["NAS_IP"] + "/16", strict=False))
 def candidates():
-    # Docker's usual pool first (172.17-172.27), then 172.16.x, then 192.168.32.x and up. On the production
-    # hosts other apps already hold every 172.17-172.31 /16 and 192.168.0-31 (Nov 2026); AASTAR Logistic
-    # took 172.16.249.0/24 and PCT 172.16.250.0/24. Any of them must also be unused by the company's
-    # office / VPN networks, which only infra can confirm.
-    for second in range(27, 16, -1):
-        for third in range(250, 0, -1):
-            yield f"172.{second}.{third}.0/24"
-    for third in range(250, 0, -1):
-        yield f"172.16.{third}.0/24"
+    # 192.168.250.x downwards only. The two-zone guideline (v4, Dec 2026) forbids Docker networks inside the
+    # VPC 172.16.0.0/12: Docker's own 172.17-31 pool hides routes to RDS, the Synology and the office
+    # (docs/09-HA-READINESS.md). The final choice comes from Infra's register (app, ports, Docker /24), which
+    # also knows the office / VPN ranges.
     for third in range(250, 31, -1):
         yield f"192.168.{third}.0/24"
 for c in candidates():
@@ -96,8 +91,9 @@ for c in candidates():
 print("NONE")
 PY
 )
-[ "$SUGGEST" = NONE ] && say FAIL "no free /24 in 172.16-172.27 or 192.168.32-250 - choose by hand" || say OK "suggested subnet for ${APP}_net: $SUGGEST"
-case "$SUGGEST" in 172.1[7-9].*|172.2[0-7].*|NONE) ;; *) say WARN "$SUGGEST is outside Docker's usual pool - confirm with infra that the office / VPN networks do not use it";; esac
+[ "$SUGGEST" = NONE ] && say FAIL "no free /24 in 192.168.32-250 - ask Infra's register" || say OK "suggested subnet for ${APP}_net: $SUGGEST (confirm it in Infra's register - office / VPN ranges)"
+CUR=$(docker network inspect "${APP}_net" --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}' 2>/dev/null)
+case "$CUR" in 172.1[6-9].*|172.2[0-9].*|172.3[01].*) say WARN "${APP}_net uses $CUR, inside the VPC 172.16.0.0/12 - move it to a /24 outside (two-zone guideline v4)";; esac
 echo "$SUBNETS" | grep -Eq ' 172\.3[01]\.' && say WARN "a Docker network of ANOTHER app holds a 172.30/31 range - the NAS may be shadowed on this host (report to its owner; this app adds nothing there)"
 
 # ── NAS: this app has none; list what exists, never touch it ──

@@ -16,6 +16,7 @@ Alibaba Cloud, 3 servers (frontend · backend · ApsaraDB RDS PG18), DWS Hub SSO
 | `docs/06-STAGING-DEPLOYMENT.md` | Staging on the shared Docker hosts: FE 172.28.92.56:3170, BE 172.28.92.57:4170, ApsaraDB |
 | `docs/07-SHEET-SOURCES.md` | The four Google Sheet sources (Market Price, China/India parity, Argus) mapped to app sections |
 | `docs/08-PRODUCTION-DEPLOYMENT.md` | Production on the shared hosts: FE 172.28.80.50:3170, BE 172.28.80.51:4170, shared ApsaraDB PG18, staging-copy start |
+| `docs/09-HA-READINESS.md` | Two-zone readiness (guideline v4): critique, R1–R10 scorecard, inventory, Zone B pilot, ALB values, `deploy/ha/` kit |
 | `docs/legacy/CLAUDE-legacy.md` | Old guide — domain formulas and history of the legacy app |
 | `backend/` | FastAPI API + pipeline worker (Python 3.12) |
 | `backend/app/sheets/` | Google Sheet sources: Argus → Waste/Bio, Tradable Prem, India/China parity (`sheet_refresh` job) |
@@ -41,6 +42,9 @@ Alibaba Cloud, 3 servers (frontend · backend · ApsaraDB RDS PG18), DWS Hub SSO
 - **No external CDNs** in the frontend (CSP allows only self + the DWS Hub origin).
 - **Claude API** only through `backend/app/integrations/claude.py` (model, fallback, stop reasons). Tests
   replace `claude.run`; never call the real API from tests.
+- **Two-zone safe (docs/09):** no state in process memory or on disk that another node must see (shared state →
+  PostgreSQL; Redis only as a cache that may be empty or down); scheduled work only in the leader-elected worker;
+  new settings default to the single-server behaviour.
 - LSEG field names: plain `Last`, `Settlement Price`, … — never `Open Price` / `Close` (rejected by the API).
 
 ## Commands

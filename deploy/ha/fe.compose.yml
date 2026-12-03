@@ -1,0 +1,30 @@
+# TWO-ZONE LAYOUT - frontend node. Same file on Zone A (172.28.80.50) and Zone B (172.28.96.50), and for the
+# pilot. Guide: docs/09-HA-READINESS.md. Run through deploy/ha/dc.sh fe (or release.sh fe).
+#
+# The ALB's FE server group sends users here (health check HEAD /health). This nginx serves the pages and
+# forwards /api to BACKEND_SERVERS - the ALB internal listener's Zone A and Zone B addresses, never a BE
+# server's own address - retrying the other one when a connection fails (rule R3).
+services:
+  web:
+    image: aastar-price-frontend:${AASTAR_PRICE_IMAGE_TAG:-ha}
+    restart: unless-stopped
+    environment:
+      BACKEND_SERVERS: ${BACKEND_SERVERS:?set BACKEND_SERVERS (the ALB internal listener, both zones) in .env}
+      # Whose X-Forwarded-For is believed: the ALB's own addresses (its vSwitch ranges).
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:?set TRUSTED_PROXY_CIDRS in .env}
+      HUB_ORIGIN: ${HUB_ORIGIN:-https://dwshub.kpndomain.com}
+      # Shorter than the ALB idle timeout (75 s), or a POST may land on a connection the ALB just closed.
+      UPSTREAM_KEEPALIVE_TIMEOUT: ${UPSTREAM_KEEPALIVE_TIMEOUT:-10s}
+    ports:
+      - "${AASTAR_PRICE_BIND_IP:?set AASTAR_PRICE_BIND_IP (this server's private address) in .env}:${AASTAR_PRICE_WEB_PORT:-3170}:80"
+    networks: [app]
+    mem_limit: 256m
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "5" }
+
+networks:
+  app:
+    ipam:
+      config:
+        - subnet: ${AASTAR_PRICE_SUBNET:?set AASTAR_PRICE_SUBNET in .env - see deploy/ha/preflight.sh}

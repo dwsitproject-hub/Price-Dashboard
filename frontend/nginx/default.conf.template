@@ -5,6 +5,8 @@
 #   TRUSTED_PROXY_CIDR, TRUSTED_HOST_IP  the only addresses whose X-Forwarded-For is believed: a host nginx in
 #                 front (a vhost for a domain name). Default 127.0.0.1 = no proxy trusted, the visitor connects
 #                 directly. Production: the app's Docker subnet and the FE server's own address.
+# Two-zone setup (docs/09-HA-READINESS.md): BACKEND_SERVERS (several /api upstreams, default API_UPSTREAM) and
+# TRUSTED_PROXY_CIDRS (a list, default the two values above) are rendered by 12-aastar-upstream.sh.
 # Plain HTTP: TLS, where there is any, terminates in front of this container. Host-installed variant for
 # production: deploy/nginx/aastar.conf
 server {
@@ -24,15 +26,22 @@ server {
     # nginx (vhost), the connection comes from that host - its own address, or the Docker network's gateway - and
     # only then is the last X-Forwarded-For entry (the address the host nginx saw) taken instead. Anyone else's
     # X-Forwarded-For is ignored, so the audit log and the sign-in rate limit cannot be fooled.
-    set_real_ip_from ${TRUSTED_PROXY_CIDR};
-    set_real_ip_from ${TRUSTED_HOST_IP};
-    real_ip_header X-Forwarded-For;
+    # The trusted list is written by 12-aastar-upstream.sh (TRUSTED_PROXY_CIDRS, default the two values above).
+    include /etc/nginx/aastar-realip.inc;
 
     location = /healthz { access_log off; add_header Content-Type text/plain; return 200 "ok\n"; }
+    # The ALB's health check for the FE server group (HEAD /health, expects 200).
+    location = /health { access_log off; default_type text/plain; return 200 "ok\n"; }
 
     location /api/ {
         client_max_body_size 32m;   # document / SND uploads; the API enforces per-route limits
-        proxy_pass http://${API_UPSTREAM};
+        # upstream aastar_api = BACKEND_SERVERS (12-aastar-upstream.sh). A connection that fails or a 502 is
+        # retried once on the other server - for a POST only if it was never sent (nginx's own rule), and
+        # never after 15 s, so a slow request is not run twice.
+        proxy_pass http://aastar_api;
+        proxy_next_upstream error timeout http_502;
+        proxy_next_upstream_tries 2;
+        proxy_next_upstream_timeout 15s;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_set_header Host $host;

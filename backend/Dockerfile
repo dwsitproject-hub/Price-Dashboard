@@ -28,6 +28,8 @@ HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=5 \
 # Gunicorn reads WEB_CONCURRENCY (workers) and FORWARDED_ALLOW_IPS (trusted proxy, i.e. the Nginx that
 # sets X-Forwarded-For) from the environment. The default trusts only loopback, so a forgotten setting can never
 # let callers spoof their address; servers set the frontend host's IP, the local compose stack sets "*".
+# --graceful-timeout 25: on SIGTERM finish in-flight requests, then exit before Docker's 30 s stop_grace_period.
+# Extra flags per environment through GUNICORN_CMD_ARGS (the HA env sets --keep-alive above the ALB idle timeout).
 # 2 workers x (DB_POOL_SIZE 4 + DB_MAX_OVERFLOW 2) + the worker's 6 = 18 connections (aastar_app limit 40).
 CMD ["gunicorn", "app.main:app", "-k", "uvicorn.workers.UvicornWorker", "-b", "0.0.0.0:8000", \
-     "--timeout", "120", "--access-logfile", "-"]
+     "--timeout", "120", "--graceful-timeout", "25", "--access-logfile", "-"]

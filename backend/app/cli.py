@@ -4,6 +4,7 @@
     python -m app.cli run --kind demo_seed      # run a pipeline step synchronously
     python -m app.cli run --kind incremental|full|recompute
     python -m app.cli gen-keys                  # print fresh APP_SECRET_KEY / APP_ENCRYPTION_KEY
+    python -m app.cli ha-check                  # two-zone readiness checks (docs/09-HA-READINESS.md)
 """
 from __future__ import annotations
 
@@ -25,6 +26,11 @@ def main() -> None:
     r = sub.add_parser("run")
     r.add_argument("--kind", required=True, choices=["demo_seed", "incremental", "full", "recompute"])
     sub.add_parser("gen-keys")
+    sub.add_parser("ha-check")
+    pw = sub.add_parser("set-local-password", help="pilot only: a local sign-in for a tester on a database COPY")
+    pw.add_argument("--email", required=True)
+    pw.add_argument("--this-is-a-copy", action="store_true", required=True,
+                    help="confirms the database is a throwaway copy (e.g. the Zone B pilot), not production")
     args = ap.parse_args()
 
     if args.cmd == "gen-keys":
@@ -42,6 +48,46 @@ def main() -> None:
         from app.pipeline import runner
         rid = runner.enqueue(args.kind, "cli")
         print(f"run {rid}: {runner.execute(rid)}")
+    elif args.cmd == "ha-check":
+        from app import hacheck
+        raise SystemExit(hacheck.run())
+    elif args.cmd == "set-local-password":
+        raise SystemExit(set_local_password(args.email))
+
+
+def set_local_password(email: str) -> int:
+    """Zone B pilot: the copied users sign in through the Hub, which only knows production redirect URLs, so
+    testers need a local password. Refused while SSO is on (a real deployment); the password is read from
+    PILOT_PASSWORD or prompted, never taken from the command line (shell history)."""
+    import getpass
+    import os
+
+    from app.core.db import session_scope
+    from app.core.errors import ApiError
+    from app.services import audit
+    from app.services import auth as auth_service
+
+    s = get_settings()
+    if s.sso_enabled or not s.auth_local_enabled:
+        print("refused: SSO_ENABLED must be false and AUTH_LOCAL_ENABLED true (pilot settings)")
+        return 2
+    password = os.environ.get("PILOT_PASSWORD") or getpass.getpass(f"New local password for {email}: ")
+    with session_scope() as db:
+        user = auth_service.find_by_email(db, email)
+        if user is None:
+            print(f"no user {email}")
+            return 1
+        try:
+            auth_service.set_password(db, user, password)   # enforces the password policy
+        except ApiError as exc:
+            print(f"refused: {getattr(exc, 'message', exc)}")
+            return 1
+        if user.auth_provider == "sso":
+            user.auth_provider = "both"
+        audit.record(db, "PASSWORD_RESET", actor_email="cli:set-local-password", target_type="user",
+                     target_id=str(user.id), details={"reason": "pilot local sign-in"})
+    print(f"local sign-in set for {email}")
+    return 0
 
 
 if __name__ == "__main__":

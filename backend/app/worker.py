@@ -5,12 +5,15 @@
 from __future__ import annotations
 
 import logging
+import os
 import signal
+import threading
 
-from apscheduler.schedulers.blocking import BlockingScheduler
+from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from sqlalchemy import text
 
+from app.core import leader
 from app.core.config import get_settings
 from app.core.db import SessionLocal, get_engine
 from app.core.logging import configure_logging
@@ -91,9 +94,37 @@ def bootstrap_intel_if_empty() -> None:
         intel_jobs.enqueue("sheet_refresh", trigger="startup")
 
 
+_stop = threading.Event()
+WATCHDOG_SECONDS = 10
+
+
 def main() -> None:
     s = get_settings()
     configure_logging(s.log_level)
+    signal.signal(signal.SIGTERM, lambda *_: _stop.set())
+    # Active/standby (app/core/leader.py): with one worker this returns at once - today's behaviour.
+    lock = leader.acquire(_stop, s.worker_standby_poll_seconds)
+    if lock is None:
+        logger.info("standby worker stopped")
+        return
+    logger.info("this worker is the active scheduler")
+    try:
+        sched = _start_scheduler(s)
+        while not _stop.wait(WATCHDOG_SECONDS):
+            if not leader.alive(lock):
+                # The lock went with the session; the standby may already be active. Exit at once (running
+                # jobs included - their runs are marked failed by the next active worker's recovery) and let
+                # Docker restart this container as a standby.
+                logger.error("lost the leader lock - exiting so this worker restarts as standby")
+                sched.shutdown(wait=False)
+                os._exit(3)
+        sched.shutdown(wait=False)
+        logger.info("worker stopped")
+    finally:
+        leader.release(lock)
+
+
+def _start_scheduler(s) -> BackgroundScheduler:
     recovered = runner.recover_interrupted()
     if recovered:
         logger.warning("%s interrupted run(s) marked failed", recovered)
@@ -103,7 +134,7 @@ def main() -> None:
     bootstrap_data_if_empty()
     bootstrap_intel_if_empty()
 
-    sched = BlockingScheduler(timezone=s.pipeline_tz)
+    sched = BackgroundScheduler(timezone=s.pipeline_tz)
     sched.add_job(scheduled_run, CronTrigger.from_crontab(s.pipeline_cron, timezone=s.pipeline_tz),
                   id="daily_pipeline", max_instances=1, coalesce=True, misfire_grace_time=3600)
     sched.add_job(drain_queue, "interval", seconds=5, id="queue", max_instances=1, coalesce=True)
@@ -116,9 +147,9 @@ def main() -> None:
     sched.add_job(scheduled_intel, CronTrigger.from_crontab(s.sheets_cron, timezone=s.pipeline_tz),
                   args=["sheet_refresh"], id="sheets", max_instances=1, coalesce=True, misfire_grace_time=3600)
     sched.add_job(housekeeping, "cron", hour=3, minute=15, id="housekeeping")
-    signal.signal(signal.SIGTERM, lambda *_: sched.shutdown(wait=False))
-    logger.info("worker started — schedule %r (%s)", s.pipeline_cron, s.pipeline_tz)
     sched.start()
+    logger.info("worker started — schedule %r (%s)", s.pipeline_cron, s.pipeline_tz)
+    return sched
 
 
 if __name__ == "__main__":

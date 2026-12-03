@@ -88,6 +88,25 @@ class Settings(BaseSettings):
     sheets_cron: str = "30 8 * * mon-fri"   # after the 08:00 LSEG pipeline; also queued after every pipeline run
     google_service_account_file: str = ""   # optional key file path; the admin page can store the key instead
 
+    # -- High availability: two BE nodes behind the ALB (docs/09-HA-READINESS.md) --------------------------
+    # Every default below is the single-server behaviour; the HA env sets them.
+    # Shared rate limits. Empty = per-process limits (correct on one node only). redis:// or rediss://
+    # (TLS; add ?ssl_ca_certs=/path/ca.pem for a private CA). Redis is a cache: when it is unreachable the
+    # limits fall back to per-process ones and nothing else changes.
+    redis_url: str = ""
+    redis_password: str = ""               # kept out of the URL so special characters need no escaping
+    redis_key_prefix: str = "aastar-price:"
+    redis_timeout_seconds: float = 0.5
+    # Addresses / CIDRs whose X-Forwarded-For is believed (the ALB's vSwitch ranges, the FE servers).
+    # Gunicorn's FORWARDED_ALLOW_IPS takes single IPs only, but ALB connections come from a pool of addresses.
+    # Empty = only FORWARDED_ALLOW_IPS applies (today's behaviour).
+    trusted_proxies: str = ""
+    # OpenAPI / Swagger UI. Default: on for local/dev/sit. The HA rule R3 wants the BE to expose /api only.
+    api_docs_enabled: bool | None = None
+    # Worker active/standby: the worker that holds the leader lock schedules; another one waits and checks
+    # every N seconds, taking over when the leader's database session ends.
+    worker_standby_poll_seconds: int = 15
+
     @field_validator("app_env")
     @classmethod
     def _env(cls, v: str) -> str:
@@ -112,6 +131,14 @@ class Settings(BaseSettings):
     @property
     def allowed_origins(self) -> set[str]:
         return {o.strip().rstrip("/") for o in self.app_allowed_origins.split(",") if o.strip()}
+
+    @property
+    def docs_enabled(self) -> bool:
+        return self.app_env in ("local", "dev", "sit") if self.api_docs_enabled is None else self.api_docs_enabled
+
+    @property
+    def trusted_proxy_list(self) -> list[str]:
+        return [p.strip() for p in self.trusted_proxies.split(",") if p.strip()]
 
     @property
     def demo_allowed(self) -> bool:

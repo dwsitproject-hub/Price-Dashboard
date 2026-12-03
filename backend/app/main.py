@@ -3,15 +3,18 @@ from __future__ import annotations
 
 import logging
 import time
+from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from app.api.routes import admin, auth, health, intel, market, sheets
 from app.core.config import APP_VERSION, get_settings
 from app.core.crypto import random_token
+from app.core.db import get_engine
 from app.core.errors import install_error_handlers
 from app.core.logging import configure_logging, log_event, request_id_var, user_id_var
 
@@ -72,19 +75,33 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
             h.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 
 
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    yield
+    # Graceful stop (SIGTERM): Gunicorn has stopped accepting connections and finished the in-flight requests
+    # (--graceful-timeout); hand the database connections back instead of leaving them to time out on RDS.
+    get_engine().dispose()
+
+
 def create_app() -> FastAPI:
     s = get_settings()
     configure_logging(s.log_level)
-    docs = "/api/docs" if s.app_env in ("local", "dev", "sit") else None
+    docs = "/api/docs" if s.docs_enabled else None
     app = FastAPI(title="AASTAR Price Dashboard API", version=APP_VERSION, docs_url=docs, redoc_url=None,
-                  openapi_url="/api/openapi.json" if docs else None)
+                  openapi_url="/api/openapi.json" if docs else None, lifespan=lifespan)
     app.add_middleware(RequestContextMiddleware)
+    if s.trusted_proxy_list:
+        # Added last = runs first, so the request id, audit log and rate limits all see the visitor's address.
+        # Walks X-Forwarded-For from the right and takes the first address that is not a trusted hop.
+        app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=s.trusted_proxy_list)
     install_error_handlers(app)
     for r in (health.router, auth.router, market.router, intel.router, admin.router, sheets.router,
               sheets.admin_router):
         app.include_router(r, prefix="/api")
-    logger.info("AASTAR API %s starting (env=%s, sso=%s, lseg=%s)", APP_VERSION, s.app_env, s.sso_configured,
-                s.lseg_configured)
+    app.include_router(health.root_router)  # /health/live, /health/ready for the ALB
+    logger.info("AASTAR API %s starting (env=%s, sso=%s, lseg=%s, redis=%s, trusted_proxies=%s)", APP_VERSION,
+                s.app_env, s.sso_configured, s.lseg_configured, "on" if s.redis_url else "off",
+                len(s.trusted_proxy_list))
     return app
 
 

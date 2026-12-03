@@ -15,6 +15,9 @@ COPY --from=build /src/dist /usr/share/nginx/html
 RUN rm -f /usr/share/nginx/html/assets/*.map /etc/nginx/conf.d/default.conf
 # Rendered into /etc/nginx/conf.d/ at start; only variables that are set are substituted.
 COPY nginx/default.conf.template nginx/security-headers.inc.template /etc/nginx/templates/
+# Renders the /api upstream list and the trusted-proxy list before the templates (BACKEND_SERVERS etc.).
+COPY nginx/12-aastar-upstream.sh /docker-entrypoint.d/
+RUN chmod 755 /docker-entrypoint.d/12-aastar-upstream.sh
 # TRUSTED_*: no proxy in front unless the deployment says so (production: deploy/production/fe.compose.yml).
 ENV API_UPSTREAM=api:8000 HUB_ORIGIN=http://localhost:4000 TRUSTED_PROXY_CIDR=127.0.0.1/32 TRUSTED_HOST_IP=127.0.0.1
 EXPOSE 80

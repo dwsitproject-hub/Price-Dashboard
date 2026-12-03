@@ -1,0 +1,68 @@
+# TWO-ZONE LAYOUT - backend node. Same file on Zone A (172.28.80.51) and Zone B (172.28.96.51), and for the
+# isolated Zone B pilot. Guide: docs/09-HA-READINESS.md. Run it through deploy/ha/dc.sh be (or release.sh be),
+# which points Compose at the runtime folder (AASTAR_PRICE_RUN_DIR, default /opt/aastar-price-ha):
+#   .env              compose values: subnet, bind address, ports, profiles (deploy/ha/compose.env.example)
+#   production.env    the app settings (deploy/production/production.env)
+#   ha.env            the two-zone settings, loaded after production.env (deploy/ha/ha.env.example)
+#   secrets.env       database URLs, keys, Redis password, LSEG / Claude credentials (chmod 600)
+#
+# Differences from deploy/production/be.compose.yml (rules R2, R3, R5, R8):
+#   - no container_name: the same file runs anywhere, and a second API container (profile "pair") can run
+#     next to the first for the one-server pilot;
+#   - no extra_hosts: the Hub is reached by its DNS name, never a pinned address;
+#   - a worker on EVERY node: the one holding the leader lock schedules, the others wait (app/core/leader.py);
+#   - bind address, ports and image tag come from .env; nothing names a Zone A address.
+x-backend: &backend
+  image: aastar-price-backend:${AASTAR_PRICE_IMAGE_TAG:-ha}
+  env_file:
+    - ./production.env
+    - ./ha.env
+    - ./secrets.env
+  environment:
+    APP_RELEASE: ${AASTAR_PRICE_RELEASE:-ha}
+  restart: unless-stopped
+  stop_grace_period: 30s          # Gunicorn --graceful-timeout 25 finishes in-flight requests first
+  networks: [app]
+  logging:
+    driver: json-file
+    options: { max-size: "20m", max-file: "5" }
+
+services:
+  migrate:
+    <<: *backend
+    # Once per release, before any API container is replaced (release.sh). Migrations must be
+    # backward-compatible: the other zone still runs the previous code until its own release.
+    command: ["sh", "-c", "alembic upgrade head && python -m app.cli bootstrap"]
+    restart: "no"
+    profiles: ["migrate"]
+
+  api:
+    <<: *backend
+    ports:
+      # The server's private address. Security group: this port open to the ALB's addresses only.
+      - "${AASTAR_PRICE_BIND_IP:?set AASTAR_PRICE_BIND_IP (this server's private address) in .env}:${AASTAR_PRICE_API_PORT:-4170}:8000"
+    mem_limit: 1g
+
+  api2:
+    # Pilot only (COMPOSE_PROFILES=pair): a second API container on the same server, so failover can be
+    # tested on one node. Leave it off in production: it doubles this node's database connections.
+    <<: *backend
+    profiles: ["pair"]
+    ports:
+      - "${AASTAR_PRICE_BIND_IP:?set AASTAR_PRICE_BIND_IP in .env}:${AASTAR_PRICE_API2_PORT:-4171}:8000"
+    mem_limit: 1g
+
+  worker:
+    <<: *backend
+    # Active on one node, standby on the other (leader lock 42000); each job keeps its own lock too.
+    command: ["python", "-m", "app.worker"]
+    healthcheck: { disable: true }
+    mem_limit: 2g
+
+networks:
+  app:
+    ipam:
+      config:
+        # Required, no default: a /24 OUTSIDE 172.16.0.0/12 (the VPC) and the office ranges, from Infra's
+        # register (deploy/ha/preflight.sh checks it). Docker's own 172.17-31 pool hides VPC routes.
+        - subnet: ${AASTAR_PRICE_SUBNET:?set AASTAR_PRICE_SUBNET in .env - see deploy/ha/preflight.sh}
