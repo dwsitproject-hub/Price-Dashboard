@@ -5,7 +5,7 @@
 #   /opt/aastar-price-ha/src/deploy/ha/dc.sh be ps
 #   /opt/aastar-price-ha/src/deploy/ha/dc.sh be logs -f worker
 #   /opt/aastar-price-ha/src/deploy/ha/dc.sh be run --rm --no-deps api python -m app.cli ha-check
-#   AASTAR_PRICE_RUN_DIR=/opt/aastar-price-pilot .../dc.sh be ps          # the Zone B pilot
+#   AASTAR_PRICE_RUN_DIR=/opt/aastar-price-pilot .../dc.sh be ps          # the test servers
 set -euo pipefail
 ROLE="${1:-}"
 case "$ROLE" in be|fe) shift ;; *) echo "usage: dc.sh be|fe <docker compose command...>" >&2; exit 2 ;; esac

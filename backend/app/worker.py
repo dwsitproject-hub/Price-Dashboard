@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import signal
@@ -97,31 +98,72 @@ def bootstrap_intel_if_empty() -> None:
 _stop = threading.Event()
 WATCHDOG_SECONDS = 10
 
+# Scheduled callables currently executing (all run in the scheduler's threads). Read when the leader lock is
+# lost: idle -> step down in-process; busy -> exit, so a job never keeps running without its locks.
+_running = 0
+_running_lock = threading.Lock()
+
+
+def _tracked(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        global _running
+        with _running_lock:
+            _running += 1
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            with _running_lock:
+                _running -= 1
+    return wrapper
+
+
+def jobs_running() -> int:
+    with _running_lock:
+        return _running
+
 
 def main() -> None:
     s = get_settings()
     configure_logging(s.log_level)
     signal.signal(signal.SIGTERM, lambda *_: _stop.set())
-    # Active/standby (app/core/leader.py): with one worker this returns at once - today's behaviour.
-    lock = leader.acquire(_stop, s.worker_standby_poll_seconds)
-    if lock is None:
-        logger.info("standby worker stopped")
-        return
-    logger.info("this worker is the active scheduler")
-    try:
-        sched = _start_scheduler(s)
-        while not _stop.wait(WATCHDOG_SECONDS):
-            if not leader.alive(lock):
-                # The lock went with the session; the standby may already be active. Exit at once (running
-                # jobs included - their runs are marked failed by the next active worker's recovery) and let
-                # Docker restart this container as a standby.
-                logger.error("lost the leader lock - exiting so this worker restarts as standby")
+    serve(_stop, s.worker_standby_poll_seconds, lambda: _start_scheduler(s))
+    logger.info("worker stopped")
+
+
+def serve(stop: threading.Event, poll_seconds: float, start, watchdog_seconds: float = WATCHDOG_SECONDS,
+          key: int = leader.WORKER_LEADER_KEY) -> None:
+    """Active/standby loop (app/core/leader.py). With one worker the lock is taken at once - today's behaviour.
+
+    Losing the lock (its database session ended: an RDS failover, or pg_terminate_backend - guideline test T6)
+    while idle steps this worker back to standby inside the same process, so the container is NOT restarted.
+    Losing it while a job is running exits the process instead: that job's own advisory lock went with the same
+    sessions, and the job must not carry on beside the new active worker; its run is marked failed by the next
+    active worker's recovery and Docker restarts this container as a standby.
+    """
+    while True:
+        lock = leader.acquire(stop, poll_seconds, key)
+        if lock is None:
+            return  # stopped while standby
+        logger.info("this worker is the active scheduler")
+        sched = None
+        lost = False
+        try:
+            sched = start()
+            while not stop.wait(watchdog_seconds):
+                if not leader.alive(lock):
+                    lost = True
+                    break
+        finally:
+            if sched is not None:
                 sched.shutdown(wait=False)
-                os._exit(3)
-        sched.shutdown(wait=False)
-        logger.info("worker stopped")
-    finally:
-        leader.release(lock)
+            leader.release(lock)
+        if not lost:
+            return  # SIGTERM
+        if jobs_running():
+            logger.error("lost the leader lock while a job was running - exiting; Docker restarts this worker")
+            os._exit(3)
+        logger.warning("lost the leader lock while idle - back to standby (no restart)")
 
 
 def _start_scheduler(s) -> BackgroundScheduler:
@@ -135,18 +177,19 @@ def _start_scheduler(s) -> BackgroundScheduler:
     bootstrap_intel_if_empty()
 
     sched = BackgroundScheduler(timezone=s.pipeline_tz)
-    sched.add_job(scheduled_run, CronTrigger.from_crontab(s.pipeline_cron, timezone=s.pipeline_tz),
+    sched.add_job(_tracked(scheduled_run), CronTrigger.from_crontab(s.pipeline_cron, timezone=s.pipeline_tz),
                   id="daily_pipeline", max_instances=1, coalesce=True, misfire_grace_time=3600)
-    sched.add_job(drain_queue, "interval", seconds=5, id="queue", max_instances=1, coalesce=True)
+    sched.add_job(_tracked(drain_queue), "interval", seconds=5, id="queue", max_instances=1, coalesce=True)
     # Intelligence jobs run in their own thread, so a long Claude call never delays the price pipeline.
-    sched.add_job(drain_jobs, "interval", seconds=5, id="jobs", max_instances=1, coalesce=True)
-    sched.add_job(scheduled_intel, CronTrigger.from_crontab(s.cftc_cron, timezone=s.pipeline_tz),
+    sched.add_job(_tracked(drain_jobs), "interval", seconds=5, id="jobs", max_instances=1, coalesce=True)
+    intel = _tracked(scheduled_intel)
+    sched.add_job(intel, CronTrigger.from_crontab(s.cftc_cron, timezone=s.pipeline_tz),
                   args=["cftc_refresh"], id="cftc", max_instances=1, coalesce=True, misfire_grace_time=6 * 3600)
-    sched.add_job(scheduled_intel, CronTrigger.from_crontab(s.calendar_cron, timezone=s.pipeline_tz),
+    sched.add_job(intel, CronTrigger.from_crontab(s.calendar_cron, timezone=s.pipeline_tz),
                   args=["calendar_refresh"], id="calendar", max_instances=1, coalesce=True, misfire_grace_time=3600)
-    sched.add_job(scheduled_intel, CronTrigger.from_crontab(s.sheets_cron, timezone=s.pipeline_tz),
+    sched.add_job(intel, CronTrigger.from_crontab(s.sheets_cron, timezone=s.pipeline_tz),
                   args=["sheet_refresh"], id="sheets", max_instances=1, coalesce=True, misfire_grace_time=3600)
-    sched.add_job(housekeeping, "cron", hour=3, minute=15, id="housekeeping")
+    sched.add_job(_tracked(housekeeping), "cron", hour=3, minute=15, id="housekeeping")
     sched.start()
     logger.info("worker started — schedule %r (%s)", s.pipeline_cron, s.pipeline_tz)
     return sched

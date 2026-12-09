@@ -101,7 +101,10 @@ class Settings(BaseSettings):
     # Gunicorn's FORWARDED_ALLOW_IPS takes single IPs only, but ALB connections come from a pool of addresses.
     # Empty = only FORWARDED_ALLOW_IPS applies (today's behaviour).
     trusted_proxies: str = ""
-    # OpenAPI / Swagger UI. Default: on for local/dev/sit. The HA rule R3 wants the BE to expose /api only.
+    # The BE exposes /api and the health checks only (rule R3). BACKEND_API_ONLY=true is the guideline's name
+    # for it (as in PM Tool) and turns the OpenAPI / Swagger UI off; API_DOCS_ENABLED sets the docs explicitly.
+    # Default: docs on for local/dev/sit.
+    backend_api_only: bool = False
     api_docs_enabled: bool | None = None
     # Worker active/standby: the worker that holds the leader lock schedules; another one waits and checks
     # every N seconds, taking over when the leader's database session ends.
@@ -134,7 +137,9 @@ class Settings(BaseSettings):
 
     @property
     def docs_enabled(self) -> bool:
-        return self.app_env in ("local", "dev", "sit") if self.api_docs_enabled is None else self.api_docs_enabled
+        if self.api_docs_enabled is not None:
+            return self.api_docs_enabled
+        return not self.backend_api_only and self.app_env in ("local", "dev", "sit")
 
     @property
     def trusted_proxy_list(self) -> list[str]:

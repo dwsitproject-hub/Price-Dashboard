@@ -80,7 +80,9 @@ def test_alb_health_checks(client):
     assert live.status_code == 200 and live.json()["status"] == "ok"
     ready = client.get("/health/ready")
     assert ready.status_code == 200
-    assert ready.json()["status"] == "ready" and ready.json()["redis"] == "off"
+    body = ready.json()
+    assert body["ok"] is True and body["status"] == "ready" and body["db"] == "ok"
+    assert body["redis"] == "off" and body["files"] == "postgres"     # no file store to depend on
     assert client.head("/health/ready").status_code == 200
     assert client.get("/api/health/ready").status_code == 200       # the old paths keep working
     assert client.get("/").status_code == 404                        # nothing but /api and /health
@@ -98,6 +100,14 @@ def test_api_docs_switch(monkeypatch):
         assert c.get("/api/docs").status_code == 404
         assert c.get("/api/openapi.json").status_code == 404
     with TestClient(_app_with(monkeypatch, api_docs_enabled=True)) as c:
+        assert c.get("/api/openapi.json").status_code == 200
+
+
+def test_backend_api_only_turns_the_docs_off(monkeypatch):
+    # BACKEND_API_ONLY=true (the guideline's name) wins over the local/dev default; API_DOCS_ENABLED overrides.
+    with TestClient(_app_with(monkeypatch, app_env="sit", api_docs_enabled=None, backend_api_only=True)) as c:
+        assert c.get("/api/openapi.json").status_code == 404
+    with TestClient(_app_with(monkeypatch, app_env="sit", api_docs_enabled=None, backend_api_only=False)) as c:
         assert c.get("/api/openapi.json").status_code == 200
 
 
@@ -202,3 +212,50 @@ def test_standby_stops_cleanly_on_sigterm():
         assert leader.acquire(stop, 0.1, TEST_KEY) is None
     finally:
         leader.release(a)
+
+
+class _FakeScheduler:
+    def __init__(self) -> None:
+        self.stopped = False
+
+    def shutdown(self, wait: bool = False) -> None:
+        self.stopped = True
+
+
+def _wait(cond, seconds: float = 8.0) -> bool:
+    import time
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.05)
+    return cond()
+
+
+def test_killed_leader_session_steps_back_to_standby_without_restart():
+    """Guideline test T6: pg_terminate_backend on the worker's sessions - the container stays up (no exit, no
+    restart), the idle leader's scheduler stops, and it becomes active again once it re-takes the lock."""
+    from app import worker
+    started: list[_FakeScheduler] = []
+
+    def start():
+        started.append(_FakeScheduler())
+        return started[-1]
+
+    stop = threading.Event()
+    t = threading.Thread(target=worker.serve, args=(stop, 0.2, start), kwargs={"watchdog_seconds": 0.2, "key": TEST_KEY})
+    t.start()
+    try:
+        assert _wait(lambda: len(started) == 1)
+        with get_engine().connect() as c:
+            killed = c.execute(text(
+                "SELECT count(pg_terminate_backend(pid)) FROM pg_locks WHERE locktype = 'advisory' AND granted "
+                "AND classid = 0 AND objid = :k"), {"k": TEST_KEY}).scalar()
+        assert killed == 1
+        assert _wait(lambda: len(started) == 2)               # re-took the lock in the same process
+        assert started[0].stopped and not started[1].stopped  # the old scheduler stopped first
+        assert t.is_alive()                                   # no exit, so Docker restarts nothing
+    finally:
+        stop.set()
+        t.join(5)
+    assert not t.is_alive() and started[-1].stopped           # SIGTERM still stops cleanly

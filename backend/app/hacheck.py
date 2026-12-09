@@ -1,13 +1,19 @@
 """Two-zone readiness checks, run inside the app image on a BE node (docs/09-HA-READINESS.md).
 
     docker compose ... run --rm --no-deps api python -m app.cli ha-check
+    ... ha-check --node http://172.28.85.51:4171 --node http://172.28.96.51:4171    # + test T1 across zones
 
-Read-only except for one rate-limit key in Redis (expires in seconds). Every line is OK / WARN / FAIL;
-the exit code is 1 when any check FAILs. Run it on both nodes after a release and keep the output.
+Read-only except for one rate-limit key in Redis (expires in seconds) and, with --node and HA_CHECK_EMAIL /
+HA_CHECK_PASSWORD, one tester session. Every line is OK / WARN / FAIL / INFO; the exit code is 1 when any
+check FAILs. Run it after every release and keep the output for the write-up.
 """
 from __future__ import annotations
 
+import json
+import os
 import socket
+import urllib.error
+import urllib.request
 import uuid
 from urllib.parse import urlparse
 
@@ -32,7 +38,7 @@ class Report:
         print(f"{level:<5} {msg}", flush=True)
 
 
-def run() -> int:
+def run(nodes: list[str] | None = None) -> int:
     s = get_settings()
     r = Report()
     print(f"== AASTAR Price ha-check (env={s.app_env}, host={socket.gethostname()})")
@@ -112,5 +118,63 @@ def run() -> int:
     else:
         r.line("INFO", "SSO off (pilot: local sign-in)")
 
+    if nodes:
+        cross_node(r, nodes, s)
+
     print(f"== {'FAILED' if r.failed else 'passed'} ({r.failed} failure(s))")
     return 1 if r.failed else 0
+
+
+# -- across nodes (guideline test T1) ------------------------------------------------------------------------
+
+def _http(method: str, url: str, headers: dict | None = None, body: dict | None = None) -> tuple[int, dict, list]:
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method,
+                                 headers={"Content-Type": "application/json", **(headers or {})})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            raw, status, cookies = resp.read(), resp.status, resp.headers.get_all("Set-Cookie") or []
+    except urllib.error.HTTPError as e:
+        raw, status, cookies = e.read(), e.code, e.headers.get_all("Set-Cookie") or []
+    try:
+        payload = json.loads(raw or b"{}")
+    except ValueError:
+        payload = {}
+    return status, payload if isinstance(payload, dict) else {}, cookies
+
+
+def cross_node(r: Report, nodes: list[str], s) -> None:
+    """Each node ready; then a session made on node 1 works on node 2, and a sign-out on node 2 is seen by
+    node 1 - sessions are shared (PostgreSQL) and both nodes run with the same keys. Signs in with
+    HA_CHECK_EMAIL / HA_CHECK_PASSWORD (a pilot tester, set-local-password); writes only a session and its
+    audit entries."""
+    nodes = [n.rstrip("/") for n in nodes]
+    for n in nodes:
+        try:
+            st, body, _ = _http("GET", f"{n}/health/ready")
+            r.line("OK" if st == 200 and body.get("ok") else "FAIL", f"{n}/health/ready -> {st} {body}")
+        except OSError as exc:
+            r.line("FAIL", f"{n}/health/ready unreachable: {exc}")
+    email, password = os.environ.get("HA_CHECK_EMAIL"), os.environ.get("HA_CHECK_PASSWORD")
+    if len(nodes) < 2 or not email or not password:
+        r.line("INFO", "cross-node session check skipped (needs two --node and HA_CHECK_EMAIL / HA_CHECK_PASSWORD)")
+        return
+    origin = {"Origin": s.app_base_url.rstrip("/")}
+    try:
+        st, _, set_cookies = _http("POST", f"{nodes[0]}/api/auth/login", origin,
+                                   {"email": email, "password": password})
+        if st != 200:
+            r.line("FAIL", f"sign-in on {nodes[0]} -> {st} (APP_BASE_URL must be an allowed origin; tester password?)")
+            return
+        jar = dict(c.split(";", 1)[0].split("=", 1) for c in set_cookies if "=" in c)
+        cookie = "; ".join(f"{k}={v}" for k, v in jar.items())
+        st1, me, _ = _http("GET", f"{nodes[1]}/api/auth/me", {"Cookie": cookie})
+        r.line("OK" if st1 == 200 else "FAIL",
+               f"session from {nodes[0]} accepted by {nodes[1]} -> {st1} {me.get('email', '')}".rstrip())
+        st2, _, _ = _http("POST", f"{nodes[1]}/api/auth/logout",
+                          {**origin, "Cookie": cookie, "X-CSRF-Token": jar.get("aastar_csrf", "")})
+        st3, _, _ = _http("GET", f"{nodes[0]}/api/auth/me", {"Cookie": cookie})
+        r.line("OK" if st2 in (200, 204) and st3 == 401 else "FAIL",
+               f"sign-out on {nodes[1]} ({st2}) seen by {nodes[0]} -> {st3} (expected 401)")
+    except OSError as exc:
+        r.line("FAIL", f"cross-node session check: {exc}")

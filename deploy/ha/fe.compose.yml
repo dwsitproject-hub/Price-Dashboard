@@ -1,5 +1,7 @@
-# TWO-ZONE LAYOUT - frontend node. Same file on Zone A (172.28.80.50) and Zone B (172.28.96.50), and for the
-# pilot. Guide: docs/09-HA-READINESS.md. Run through deploy/ha/dc.sh fe (or release.sh fe).
+# TWO-ZONE LAYOUT - frontend node. The same file runs on
+#   test:        FE Zone A Test 172.28.85.50, FE Zone B 172.28.96.50  (run dir /opt/aastar-price-pilot)
+#   production:  ECS-App 172.28.80.50 (beside the running production, new port), FE Zone B 172.28.96.50
+# Guide: docs/09-HA-READINESS.md. Run through deploy/ha/dc.sh fe (or release.sh fe).
 #
 # The ALB's FE server group sends users here (health check HEAD /health). This nginx serves the pages and
 # forwards /api to BACKEND_SERVERS - the ALB internal listener's Zone A and Zone B addresses, never a BE
@@ -16,7 +18,8 @@ services:
       # Shorter than the ALB idle timeout (75 s), or a POST may land on a connection the ALB just closed.
       UPSTREAM_KEEPALIVE_TIMEOUT: ${UPSTREAM_KEEPALIVE_TIMEOUT:-10s}
     ports:
-      - "${AASTAR_PRICE_BIND_IP:?set AASTAR_PRICE_BIND_IP (this server's private address) in .env}:${AASTAR_PRICE_WEB_PORT:-3170}:80"
+      # 3171 = beside production's 3170 on ECS-App until cutover (Phase 10); confirm it in the port register.
+      - "${AASTAR_PRICE_BIND_IP:?set AASTAR_PRICE_BIND_IP (this server's private address) in .env}:${AASTAR_PRICE_WEB_PORT:-3171}:80"
     networks: [app]
     mem_limit: 256m
     logging:

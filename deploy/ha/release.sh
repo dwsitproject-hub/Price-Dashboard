@@ -5,12 +5,12 @@
 #
 #   .../deploy/ha/release.sh be <ref> [--skip-migrate]   # ref: SIT (pilot) or a release tag (production)
 #   .../deploy/ha/release.sh fe <ref>
-#   AASTAR_PRICE_RUN_DIR=/opt/aastar-price-pilot .../release.sh be SIT     # the Zone B pilot
+#   AASTAR_PRICE_RUN_DIR=/opt/aastar-price-pilot .../release.sh be SIT     # the test servers
 #
 # BE: builds the image (old one kept as :ha-prev), runs the migrations ONCE (skip them on the second zone with
-# --skip-migrate; they are idempotent anyway), then replaces api, api2 (if enabled) and the worker one at a
-# time, each only after the previous one is healthy. While the worker restarts, the other node's standby
-# worker takes over the schedule.
+# --skip-migrate; two at once are safe anyway - migrations take advisory lock 42003), then replaces the API
+# container and the worker, the worker only after the API is healthy. While the worker restarts, the other
+# node's standby worker takes over the schedule.
 set -euo pipefail
 ROLE="${1:-}"; REF="${2:-}"
 case "$ROLE" in be|fe) ;; *) echo "usage: release.sh be|fe <git ref> [--skip-migrate]" >&2; exit 2 ;; esac
@@ -32,6 +32,13 @@ need_filled .env
 if [ "$ROLE" = be ]; then
   need_filled production.env; need_filled ha.env; need_filled secrets.env
   [ "$(stat -c %a "$RUN/secrets.env")" = 600 ] || stop "chmod 600 $RUN/secrets.env"
+  # Production two-zone stack beside the single-server one (Phase 10): a single-server worker from before the
+  # HA release knows no leader lock and would schedule every job a second time on the same database. Once
+  # production runs the HA release (SIT -> staging -> main first, as Phase 10 says) it takes the same lock and
+  # the new workers simply wait as standby.
+  if [ "$(grep -sE '^COMPOSE_PROJECT_NAME=' "$RUN/.env" | cut -d= -f2)" != aastar-price-pilot ]      && docker ps --format '{{.Names}}' | grep -qx aastar-price-worker      && ! docker exec aastar-price-worker python -c "import app.core.leader" >/dev/null 2>&1; then
+    stop "aastar-price-worker runs a release without the leader lock: release the HA code to the single-server production first, or docker stop aastar-price-worker (guide, Phase 10)"
+  fi
 else
   need_filled fe-build.env
 fi
@@ -72,13 +79,13 @@ if [ "$ROLE" = be ]; then
     echo "Applying the schema migrations and the reference data (once per release)..."
     $DC run --rm migrate
   fi
-  for svc in $($DC config --services | grep -E '^(api|api2|worker)$' | sort); do
+  for svc in api worker; do
     echo "Replacing $svc..."
     $DC up -d --no-deps --force-recreate "$svc"
     wait_healthy "$svc"
   done
   BIND=$(grep -E '^AASTAR_PRICE_BIND_IP=' "$RUN/.env" | cut -d= -f2)
-  PORT=$(grep -sE '^AASTAR_PRICE_API_PORT=' "$RUN/.env" | cut -d= -f2); PORT="${PORT:-4170}"
+  PORT=$(grep -sE '^AASTAR_PRICE_API_PORT=' "$RUN/.env" | cut -d= -f2); PORT="${PORT:-4171}"
   curl -fsS "http://$BIND:$PORT/health/ready" && echo
   echo "Checks inside the image:"
   $DC run --rm --no-deps api python -m app.cli ha-check || echo "ha-check reported failures - read them above"
@@ -95,7 +102,7 @@ else
   $DC up -d --force-recreate web
   wait_healthy web
   BIND=$(grep -E '^AASTAR_PRICE_BIND_IP=' "$RUN/.env" | cut -d= -f2)
-  PORT=$(grep -sE '^AASTAR_PRICE_WEB_PORT=' "$RUN/.env" | cut -d= -f2); PORT="${PORT:-3170}"
+  PORT=$(grep -sE '^AASTAR_PRICE_WEB_PORT=' "$RUN/.env" | cut -d= -f2); PORT="${PORT:-3171}"
   curl -fsS "http://$BIND:$PORT/health"
   curl -sS "http://$BIND:$PORT/api/health/ready" && echo
 fi

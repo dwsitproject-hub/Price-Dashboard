@@ -26,7 +26,11 @@ def main() -> None:
     r = sub.add_parser("run")
     r.add_argument("--kind", required=True, choices=["demo_seed", "incremental", "full", "recompute"])
     sub.add_parser("gen-keys")
-    sub.add_parser("ha-check")
+    hc = sub.add_parser("ha-check")
+    hc.add_argument("--node", action="append", default=[],
+                    help="a BE node's base URL (repeat): health on each, and a session check across the first two")
+    ro = sub.add_parser("routes", help="write the API route inventory (docs/10-API-ROUTES.md) as Markdown")
+    ro.add_argument("--out", help="file to write (default: print)")
     pw = sub.add_parser("set-local-password", help="pilot only: a local sign-in for a tester on a database COPY")
     pw.add_argument("--email", required=True)
     pw.add_argument("--this-is-a-copy", action="store_true", required=True,
@@ -50,7 +54,17 @@ def main() -> None:
         print(f"run {rid}: {runner.execute(rid)}")
     elif args.cmd == "ha-check":
         from app import hacheck
-        raise SystemExit(hacheck.run())
+        raise SystemExit(hacheck.run(args.node))
+    elif args.cmd == "routes":
+        from pathlib import Path
+
+        from app import routes_inventory
+        md = routes_inventory.markdown()
+        if args.out:
+            Path(args.out).write_text(md, encoding="utf-8", newline="\n")
+            print(f"wrote {args.out}")
+        else:
+            print(md)
     elif args.cmd == "set-local-password":
         raise SystemExit(set_local_password(args.email))
 

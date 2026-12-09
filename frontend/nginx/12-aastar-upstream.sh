@@ -25,8 +25,9 @@ valid "$keepalive_timeout" || fail "bad UPSTREAM_KEEPALIVE_TIMEOUT: $keepalive_t
   echo "upstream aastar_api {"
   for s in $servers; do
     valid "$s" || fail "bad BACKEND_SERVERS entry: $s"
-    # One failed connection takes a server out for 10 s; nginx ignores this when the group has one server.
-    echo "    server $s max_fails=1 fail_timeout=10s;"
+    # Two failures within 10 s take a server out for 10 s (guideline v4: one blip must not eject a zone);
+    # nginx ignores this when the group has one server.
+    echo "    server $s max_fails=2 fail_timeout=10s;"
   done
   echo "    keepalive 16;"
   echo "    keepalive_timeout $keepalive_timeout;"

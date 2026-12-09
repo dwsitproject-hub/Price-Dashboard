@@ -37,11 +37,12 @@ def readiness():
         with get_engine().connect() as c:
             rev = c.execute(text("SELECT version_num FROM public.alembic_version")).scalar()
         ok = rev == expected_revision()
+        # "files": "postgres" - uploads live in the database, so there is no Synology mount to depend on.
         return JSONResponse(status_code=200 if ok else 503,
-                            content={"status": "ready" if ok else "migrations_pending", "db": "ok",
-                                     "revision": rev, "redis": redis.status()})
+                            content={"ok": ok, "status": "ready" if ok else "migrations_pending", "db": "ok",
+                                     "files": "postgres", "redis": redis.status(), "revision": rev})
     except Exception:
-        return JSONResponse(status_code=503, content={"status": "unavailable", "db": "error"})
+        return JSONResponse(status_code=503, content={"ok": False, "status": "unavailable", "db": "error"})
 
 
 # The ALB's health checks (docs/09-HA-READINESS.md): the internal listener probes the BE port directly at

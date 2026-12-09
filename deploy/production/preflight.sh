@@ -74,7 +74,10 @@ for tok in (os.environ["SUBNETS"] + " " + os.environ["ROUTES"] + " " + os.enviro
         taken.append(ipaddress.ip_network(tok, strict=False))
     except ValueError:
         pass
-fence = [ipaddress.ip_network(x) for x in ("172.28.0.0/16", "172.29.0.0/16", "172.30.0.0/16", "172.31.0.0/16")]
+# The VPC 172.16.0.0/12 and the office / VPN ranges of guideline v4 (Docker networks must avoid all of them).
+OFFICE = ("172.30.0.0/16", "10.1.1.0/24", "192.168.100.0/29", "172.16.0.0/16", "172.31.64.0/20",
+          "10.10.10.0/24", "192.168.1.0/24", "172.23.0.0/16")
+fence = [ipaddress.ip_network(x) for x in ("172.16.0.0/12",) + OFFICE]
 fence.append(ipaddress.ip_network(os.environ["NAS_IP"] + "/16", strict=False))
 def candidates():
     # 192.168.250.x downwards only. The two-zone guideline (v4, Dec 2026) forbids Docker networks inside the
